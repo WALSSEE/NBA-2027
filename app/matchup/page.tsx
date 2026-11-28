@@ -9,6 +9,8 @@ import { computePreseason, calibrateCarry, WINS_PER_NET } from "@/lib/preseason"
 import { REPL_O, REPL_D } from "@/lib/availability";
 import { withRatings, RATING_LABEL, type RatingSource } from "@/lib/ratings";
 import { teamModelFor } from "@/lib/teamModel";
+import { usePathname } from "next/navigation";
+import CupView from "./CupView";
 
 type TeamStats = {
   id: string;
@@ -276,6 +278,8 @@ function Court({ starters, color, onRemove }: { starters: DbPlayer[]; color: str
 }
 
 export default function MatchupPage() {
+  const pathname = usePathname();
+  const cupMode = !!pathname?.startsWith("/cup");
   const [teams, setTeams] = useState<TeamStats[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [games, setGames] = useState<Game[]>([]);
@@ -1332,6 +1336,21 @@ export default function MatchupPage() {
 
   if (loading) {
     return <div style={{ padding: 24, fontFamily: "system-ui", background: "#0f172a", color: "#e2e8f0", minHeight: "100vh" }}>Ladataan...</div>;
+  }
+
+  // NBA Cup -välilehti (/cup): sama laskenta kuin projectPair, ilman väsymystä ja
+  // harjoituspelisäätöä; neutraalilla kentällä kotietu 0, muuten joukkueen oma kotietu.
+  if (cupMode) {
+    const cupProject = (hName: string, aName: string, neutral: boolean) => {
+      const h = teams.find((t) => t.team === hName);
+      const a = teams.find((t) => t.team === aName);
+      const hf = finalStatsFor(h);
+      const af = finalStatsFor(a);
+      if (!h || !a || !hf || !af) return null;
+      const pace = gamePace(hf.paceActual, af.paceActual);
+      return project(hf.finalOrtg, hf.finalDrtg, af.finalOrtg, af.finalDrtg, pace, neutral ? 0 : h.home_adv ?? 0, 0, 0, 0);
+    };
+    return <CupView teams={teams} project={cupProject} marginSd={marginSd} totalSd={totalSd} secret={secret} loading={loading} />;
   }
 
   const homeP = probs?.homeWin ?? 0.5;

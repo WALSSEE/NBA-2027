@@ -9,6 +9,7 @@ const LINKS = [
   { href: "/players", label: "Players" },
   { href: "/transactions", label: "Transactions" },
   { href: "/matchup", label: "Matchup" },
+  { href: "/cup", label: "NBA Cup" },
   { href: "/games", label: "Games" },
   { href: "/season", label: "Kausi" },
 ];

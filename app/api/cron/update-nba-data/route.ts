@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { fetchResultsForDate } from "@/lib/scheduleFetch";
 import { getSupabaseAdmin } from "@/lib/supabase";
+import { backfillBoxPlayers } from "@/lib/boxBackfill";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -57,5 +58,12 @@ export async function GET(request: Request) {
     }
   }
   const remaining = new Set((missing ?? []).map((g: any) => g.date)).size - dates.length;
-  return NextResponse.json({ ok: true, updated, remainingDays: Math.max(0, remaining), log });
+  // Kokoonpanot (game_players) samalla ajolla — muutama päivä kerrallaan.
+  let box: any = null;
+  try {
+    box = await backfillBoxPlayers(supabase, SEASON, 2);
+  } catch (e: any) {
+    box = { error: e?.message ?? String(e) };
+  }
+  return NextResponse.json({ ok: true, updated, remainingDays: Math.max(0, remaining), log, box });
 }

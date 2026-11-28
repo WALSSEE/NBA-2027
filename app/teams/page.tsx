@@ -7,6 +7,7 @@ import type { PrevRow } from "@/lib/prevSeason";
 import { withRatings } from "@/lib/ratings";
 import SourceCompare from "./SourceCompare";
 import { teamModelFor, gamesByTeamFrom, seasonStartFrom, type TxRow } from "@/lib/teamModel";
+import { runBacktest, type BtResult, type GamePlayerRow } from "@/lib/backtest";
 
 type TeamStats = {
   id?: string;
@@ -171,6 +172,15 @@ export default function TeamsPage() {
   const [games, setGames] = useState<any[]>([]);
   const [transactions, setTransactions] = useState<TxRow[]>([]);
   const [alphas, setAlphas] = useState({ alpha: 0.05, paceAlpha: 0.08 });
+  const [modelOpts, setModelOpts] = useState<any>({});
+  const [bt, setBt] = useState<BtResult | null>(null);
+  const [btOpen, setBtOpen] = useState(false);
+  const [gpRows, setGpRows] = useState<GamePlayerRow[]>([]);
+  const [useLineups, setUseLineups] = useState(true);
+  const [boxMsg, setBoxMsg] = useState<string | null>(null);
+  const [boxBusy, setBoxBusy] = useState(false);
+  const [showGames, setShowGames] = useState(false);
+  const [btSort, setBtSort] = useState<"totalBias" | "marginBias" | "scoredBias" | "allowedBias">("totalBias");
   const [ortgShift, setOrtgShift] = useState(0);
   const [shiftDraft, setShiftDraft] = useState<string | null>(null);
   const [shiftMsg, setShiftMsg] = useState<string | null>(null);
@@ -187,6 +197,10 @@ export default function TeamsPage() {
     load();
     (async () => {
       try {
+        fetch("/api/game-players")
+          .then((r) => r.json())
+          .then((j) => setGpRows(j.rows ?? []))
+          .catch(() => {});
         const [pj, rj, sj, tj, stj] = await Promise.all([
           fetch("/api/players/import").then((r) => r.json()),
           fetch("/api/prev-season").then((r) => r.json()),
@@ -202,6 +216,7 @@ export default function TeamsPage() {
           alpha: typeof m.alpha === "number" ? m.alpha : 0.05,
           paceAlpha: typeof m.paceAlpha === "number" ? m.paceAlpha : 0.08,
         });
+        setModelOpts(m);
         const sh = Number(stj?.settings?.efficiency?.ortgShift);
         setOrtgShift(Number.isFinite(sh) ? sh : 0);
         setPlayers(
@@ -337,6 +352,57 @@ export default function TeamsPage() {
     const actualPace = Object.values(cur).filter((c) => c.pace != null).reduce((s, c) => s + (c.pace as number) * c.gp, 0) / n;
     return { actual: OP / P, model: modelO, modelPace, actualPace };
   }, [cur, modelBase]);
+  function runBt() {
+    if (!pre) return;
+    const homeAdv: Record<string, number> = {};
+    for (const t of Object.values(saved)) homeAdv[t.team] = Number(t.home_adv) || 0;
+    const r = runBacktest({
+      games,
+      preByTeam: pre.byTeam as any,
+      transactions,
+      alpha: alphas.alpha,
+      paceAlpha: alphas.paceAlpha,
+      usePrev: prevRows.length > 0,
+      homeAdv,
+      paceMethod: modelOpts.paceMethod,
+      b2bPenalty: typeof modelOpts.b2bPenalty === "number" ? modelOpts.b2bPenalty : undefined,
+      threeInFourPenalty: typeof modelOpts.threeInFourPenalty === "number" ? modelOpts.threeInFourPenalty : undefined,
+      b2bPaceAdj: typeof modelOpts.b2bPaceAdj === "number" ? modelOpts.b2bPaceAdj : undefined,
+      lineups: useLineups && gpRows.length ? { players: withRatings(players, preSettings.ratingSource ?? "avg"), rows: gpRows } : null,
+    });
+    setBt(r);
+    setBtOpen(true);
+  }
+  async function fetchBoxscores() {
+    if (!secret) {
+      setBoxMsg("Vaatii CRON_SECRETin.");
+      return;
+    }
+    setBoxBusy(true);
+    let total = 0;
+    try {
+      for (let i = 0; i < 40; i++) {
+        const res = await fetch("/api/cron/update-boxscores", { headers: { Authorization: `Bearer ${secret}` } });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok || !j.ok) {
+          setBoxMsg(`Virhe: ${j.error ?? res.status}`);
+          break;
+        }
+        total += j.rows ?? 0;
+        setBoxMsg(`Haetaan... ${total} pelaajariviä, ${j.remainingDates} päivää jäljellä`);
+        if (!j.remainingDates || !j.processedDates) {
+          setBoxMsg(`Valmis: ${total} uutta pelaajariviä.`);
+          break;
+        }
+      }
+      const g = await fetch("/api/game-players").then((r) => r.json());
+      setGpRows(g.rows ?? []);
+    } catch (e: any) {
+      setBoxMsg(`Virhe: ${e?.message ?? e}`);
+    } finally {
+      setBoxBusy(false);
+    }
+  }
   async function saveShift(v: number) {
     setShiftMsg(null);
     if (!secret) {
@@ -572,6 +638,186 @@ export default function TeamsPage() {
               {(levelCheck.actual - levelCheck.model).toFixed(1)}
             </strong>
             . Tempo: toteutunut {levelCheck.actualPace.toFixed(1)} · malli {levelCheck.modelPace.toFixed(1)}.
+          </div>
+        )}
+      </div>
+
+      <div style={{ marginBottom: 16, padding: "10px 12px", background: "#111827", border: "1px solid #1e293b", borderRadius: 6, fontSize: 12, color: "#94a3b8", maxWidth: 1100 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <strong style={{ color: "#e2e8f0", fontSize: 13 }}>Takautuva testi</strong>
+          <button
+            onClick={runBt}
+            disabled={!pre || games.length === 0}
+            style={{ background: "#2563eb", color: "white", border: "none", borderRadius: 4, padding: "4px 10px", fontSize: 11, cursor: "pointer" }}
+          >
+            {bt ? "Laske uudelleen" : "Laske"}
+          </button>
+          {bt && (
+            <button onClick={() => setBtOpen((o) => !o)} style={{ background: "none", border: "1px solid #334155", color: "#94a3b8", borderRadius: 4, padding: "3px 8px", fontSize: 11, cursor: "pointer" }}>
+              {btOpen ? "Piilota" : "Näytä"}
+            </button>
+          )}
+          <label style={{ display: "flex", alignItems: "center", gap: 4, color: "#cbd5e1" }}>
+            <input type="checkbox" checked={useLineups} onChange={(e) => setUseLineups(e.target.checked)} />
+            Kokoonpanot mukana ({new Set(gpRows.map((r) => `${r.date}|${r.team}`)).size / 2 | 0} ottelua haettu)
+          </label>
+          <button
+            onClick={fetchBoxscores}
+            disabled={boxBusy}
+            style={{ background: "none", border: "1px solid #334155", color: "#cbd5e1", borderRadius: 4, padding: "3px 8px", fontSize: 11, cursor: "pointer" }}
+          >
+            {boxBusy ? "Haetaan..." : "Hae kokoonpanot"}
+          </button>
+          {boxMsg && <span style={{ color: boxMsg.startsWith("Virhe") || boxMsg.startsWith("Vaatii") ? "#f87171" : "#4ade80" }}>{boxMsg}</span>}
+          <span style={{ flexBasis: "100%" }}>
+            Mitä malli olisi ennustanut kunkin pelatun ottelun päivänä (vain sitä ennen pelatut ottelut) vs. toteutunut. Kokoonpanot =
+            kuka oikeasti pelasi (ESPN box score): poissa olleet kuten Matchupin OUT. Ilman käsin säätöjä ja liigan tehokkuussäätöä;
+            nykyiset rosterit ja asetukset. Uudet ottelut haetaan päivittäin automaattisesti.
+          </span>
+        </div>
+        {bt && btOpen && (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginBottom: 8, color: "#cbd5e1" }}>
+              <span>
+                Otteluita: <strong>{bt.n}</strong> (kokoonpano mukana {bt.nLineup})
+              </span>
+              <span>
+                Total: toteutunut − malli{" "}
+                <strong style={{ color: bt.totalBias < 0 ? "#f87171" : "#4ade80" }}>{bt.totalBias > 0 ? "+" : ""}{bt.totalBias.toFixed(1)}</strong>{" "}
+                (MAE {bt.totalMae.toFixed(1)})
+              </span>
+              <span>
+                Kotimarginaali: {bt.marginBias > 0 ? "+" : ""}{bt.marginBias.toFixed(1)} (MAE {bt.marginMae.toFixed(1)})
+              </span>
+              {bt.recent && (
+                <span>
+                  Viim. 14 pv ({bt.recent.n} ott.): total {bt.recent.totalBias > 0 ? "+" : ""}{bt.recent.totalBias.toFixed(1)}, kotimarg.{" "}
+                  {bt.recent.marginBias > 0 ? "+" : ""}{bt.recent.marginBias.toFixed(1)}
+                </span>
+              )}
+            </div>
+            <div style={{ marginBottom: 6 }}>
+              Negatiivinen total = malli ennusti liikaa pisteitä. Liigan tehokkuussäätönä se vastaa noin {(bt.totalBias / 2).toFixed(1)} (ORTG kaikille).
+              Joukkueittain: <strong>Tehdyt</strong> = joukkueen pisteet − ennuste, <strong>Päästetyt</strong> = vastustajan pisteet − ennuste,{" "}
+              <strong>Marg.</strong> = joukkueen marginaali − ennuste (+ = malli aliarvioi joukkuetta). Ehdotus = puolet harhasta per 100
+              hallintoa (otos on pieni: ±3 p / ottelu on vielä kohinaa 12 pelin jälkeen). &quot;→ säätö&quot; vie ehdotuksen Malli nyt -sarakkeisiin
+              (muista rivin Tallenna).
+            </div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ borderCollapse: "collapse", fontVariantNumeric: "tabular-nums" }}>
+                <thead>
+                  <tr style={{ color: "#94a3b8", textAlign: "right" }}>
+                    <th style={{ textAlign: "left", padding: "3px 8px" }}>Joukkue</th>
+                    <th style={{ padding: "3px 8px" }}>GP</th>
+                    {(
+                      [
+                        ["scoredBias", "Tehdyt"],
+                        ["allowedBias", "Päästetyt"],
+                        ["totalBias", "Total"],
+                        ["marginBias", "Marg."],
+                      ] as const
+                    ).map(([k, l]) => (
+                      <th key={k} onClick={() => setBtSort(k)} style={{ padding: "3px 8px", cursor: "pointer", color: btSort === k ? "#e2e8f0" : "#94a3b8" }}>
+                        {l} {btSort === k ? "▼" : "↕"}
+                      </th>
+                    ))}
+                    <th style={{ padding: "3px 8px" }}>Ehdotus O / D</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...bt.teams]
+                    .sort((a, b) => Math.abs(b[btSort]) - Math.abs(a[btSort]))
+                    .map((t) => {
+                      const pace = modelBase[t.team]?.p ?? 100;
+                      const sugO = Math.round(((t.scoredBias * 100) / pace) * 0.5 * 10) / 10;
+                      const sugD = Math.round(((t.allowedBias * 100) / pace) * 0.5 * 10) / 10;
+                      const col = (v: number) => (Math.abs(v) < 1 ? "#64748b" : v > 0 ? "#4ade80" : "#f87171");
+                      const f = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1)}`;
+                      return (
+                        <tr key={t.team} style={{ borderTop: "1px solid #1e293b", textAlign: "right" }}>
+                          <td style={{ textAlign: "left", padding: "3px 8px", color: "#e2e8f0", whiteSpace: "nowrap" }}>{t.team}</td>
+                          <td style={{ padding: "3px 8px" }}>{t.gp}</td>
+                          <td style={{ padding: "3px 8px", color: col(t.scoredBias) }}>{f(t.scoredBias)}</td>
+                          <td style={{ padding: "3px 8px", color: col(-t.allowedBias) }}>{f(t.allowedBias)}</td>
+                          <td style={{ padding: "3px 8px", color: Math.abs(t.totalBias) < 2 ? "#64748b" : "#fbbf24", fontWeight: 600 }}>{f(t.totalBias)}</td>
+                          <td style={{ padding: "3px 8px", color: col(t.marginBias) }}>{f(t.marginBias)}</td>
+                          <td style={{ padding: "3px 8px", color: "#cbd5e1" }}>
+                            ORTG {f(sugO)} / DRTG {f(sugD)}
+                          </td>
+                          <td style={{ padding: "3px 8px" }}>
+                            <button
+                              onClick={() => {
+                                updateField(t.team, "adj_ortg", sugO);
+                                updateField(t.team, "adj_drtg", sugD);
+                              }}
+                              title="Asettaa säädöksi ehdotuksen (korvaa nykyisen O/D-säädön). Tallenna rivi taulukossa."
+                              style={{ background: "none", border: "1px solid #334155", color: "#94a3b8", borderRadius: 3, fontSize: 10, cursor: "pointer", padding: "1px 6px" }}
+                            >
+                              → säätö
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+            <button
+              onClick={() => setShowGames((x) => !x)}
+              style={{ marginTop: 8, background: "none", border: "1px solid #334155", color: "#94a3b8", borderRadius: 4, padding: "3px 8px", fontSize: 11, cursor: "pointer" }}
+            >
+              {showGames ? "Piilota ottelut" : "Näytä ottelut"}
+            </button>
+            {showGames && (
+              <div style={{ overflowX: "auto", maxHeight: 420, overflowY: "auto", marginTop: 6 }}>
+                <table style={{ borderCollapse: "collapse", fontVariantNumeric: "tabular-nums" }}>
+                  <thead>
+                    <tr style={{ color: "#94a3b8", textAlign: "right" }}>
+                      <th style={{ textAlign: "left", padding: "3px 8px" }}>Pvm</th>
+                      <th style={{ textAlign: "left", padding: "3px 8px" }}>Ottelu</th>
+                      <th style={{ padding: "3px 8px" }}>Malli total</th>
+                      <th style={{ padding: "3px 8px" }}>Tot.</th>
+                      <th style={{ padding: "3px 8px" }}>Ero</th>
+                      <th style={{ padding: "3px 8px" }}>Malli marg.</th>
+                      <th style={{ padding: "3px 8px" }}>Tot.</th>
+                      <th style={{ textAlign: "left", padding: "3px 8px" }}>Poissa (≥10 min rooli)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...bt.games].reverse().map((g, i) => {
+                      const pt = g.predHome + g.predAway;
+                      const at = g.actHome + g.actAway;
+                      return (
+                        <tr key={i} style={{ borderTop: "1px solid #1e293b", textAlign: "right" }}>
+                          <td style={{ textAlign: "left", padding: "3px 8px", color: "#64748b" }}>{g.date.slice(5)}</td>
+                          <td style={{ textAlign: "left", padding: "3px 8px", whiteSpace: "nowrap", color: "#e2e8f0" }}>
+                            {g.away} @ {g.home}
+                          </td>
+                          <td style={{ padding: "3px 8px" }}>{pt.toFixed(1)}</td>
+                          <td style={{ padding: "3px 8px" }}>{at}</td>
+                          <td style={{ padding: "3px 8px", color: Math.abs(at - pt) < 8 ? "#64748b" : at > pt ? "#4ade80" : "#f87171" }}>
+                            {at - pt > 0 ? "+" : ""}
+                            {(at - pt).toFixed(1)}
+                          </td>
+                          <td style={{ padding: "3px 8px" }}>
+                            {g.predHome - g.predAway > 0 ? "+" : ""}
+                            {(g.predHome - g.predAway).toFixed(1)}
+                          </td>
+                          <td style={{ padding: "3px 8px" }}>
+                            {g.actHome - g.actAway > 0 ? "+" : ""}
+                            {g.actHome - g.actAway}
+                          </td>
+                          <td style={{ textAlign: "left", padding: "3px 8px", color: "#94a3b8", fontSize: 11 }}>
+                            {g.lineup ? [...g.outAway, ...g.outHome].join(", ") || "—" : <span style={{ color: "#475569" }}>ei kokoonpanoa</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </div>

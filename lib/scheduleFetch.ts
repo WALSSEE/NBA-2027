@@ -263,3 +263,67 @@ export async function fetchPreseasonHistory(startYears: number[], withPace = tru
   }
   return list.map(({ id, ...g }) => g);
 }
+
+// ---------------------------------------------------------------------------
+// Ottelukohtaiset kokoonpanot (kuka pelasi, minuutit) ESPN:n box scoresta.
+export type BoxPlayer = { team: string; player_name: string; espn_id: string | null; minutes: number; did_play: boolean; starter: boolean; reason: string | null };
+export type BoxGame = { espnId: string; date: string; home: string; away: string; players: BoxPlayer[] };
+
+function parseMinutes(v: any): number {
+  if (v == null) return 0;
+  const s = String(v).trim();
+  if (!s || s === "--" || s === "-") return 0;
+  if (s.includes(":")) {
+    const [m, sec] = s.split(":").map(Number);
+    return (Number(m) || 0) + (Number(sec) || 0) / 60;
+  }
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : 0;
+}
+
+export function parseBoxPlayers(box: any): BoxPlayer[] {
+  const out: BoxPlayer[] = [];
+  for (const tp of box?.boxscore?.players ?? []) {
+    const team = teamOf(tp?.team?.abbreviation);
+    if (!team) continue;
+    for (const st of tp?.statistics ?? []) {
+      const keys: string[] = (st.keys ?? []).map((k: any) => String(k).toLowerCase());
+      const names: string[] = (st.names ?? st.labels ?? []).map((k: any) => String(k).toUpperCase());
+      let mi = keys.indexOf("minutes");
+      if (mi < 0) mi = names.indexOf("MIN");
+      for (const a of st.athletes ?? []) {
+        const name = a?.athlete?.displayName ?? a?.athlete?.fullName ?? a?.athlete?.shortName;
+        if (!name) continue;
+        const stats: any[] = a.stats ?? [];
+        const minutes = a.didNotPlay || mi < 0 || !stats.length ? 0 : parseMinutes(stats[mi]);
+        out.push({
+          team,
+          player_name: String(name),
+          espn_id: a?.athlete?.id != null ? String(a.athlete.id) : null,
+          minutes: Math.round(minutes * 10) / 10,
+          did_play: !a.didNotPlay && minutes > 0,
+          starter: !!a.starter,
+          reason: a.reason ? String(a.reason) : null,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export async function fetchBoxPlayersForDate(date: string): Promise<BoxGame[]> {
+  const ymd = date.replace(/-/g, "");
+  const sb = await getJson(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=${ymd}`);
+  const evs = (sb?.events ?? []).filter((ev: any) => isRegularSeason(ev) && ev.competitions?.[0]?.status?.type?.completed);
+  const res = await Promise.allSettled(
+    evs.map(async (ev: any) => {
+      const cs = ev.competitions[0].competitors ?? [];
+      const home = teamOf(cs.find((c: any) => c.homeAway === "home")?.team?.abbreviation);
+      const away = teamOf(cs.find((c: any) => c.homeAway === "away")?.team?.abbreviation);
+      if (!home || !away) return null;
+      const box = await getJson(`https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary?event=${ev.id}`, 15000);
+      return { espnId: String(ev.id), date, home, away, players: parseBoxPlayers(box) } as BoxGame;
+    })
+  );
+  return res.flatMap((r) => (r.status === "fulfilled" && r.value ? [r.value] : []));
+}
