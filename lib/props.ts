@@ -116,25 +116,28 @@ export function baseFor(logs: BoxLog[], date: string, league: Record<StatKey, nu
   return { games: n, baseMin, seasonMin: n > 0 ? minTot / n : 0, rate, avg };
 }
 
-export type RosterEntry = { name: string; base: BaseProj; out: boolean; minOverride?: number | null };
+// defMin = oletusminuutit (Matchupin roolipaino), muuten lokien painotettu keskiarvo.
+// exact = käytetään minuutteja sellaisenaan (Matchupissa käsin syötetty kokoonpano), ei skaalausta 240:een.
+export type RosterEntry = { name: string; base: BaseProj; out: boolean; minOverride?: number | null; defMin?: number | null };
 export type PlayerProj = { name: string; out: boolean; min: number; mean: Record<StatKey, number>; base: BaseProj; usage: Record<StatKey, number> };
 
 // Joukkueen ottelukohtainen ennuste: poissaolijoiden minuutit jaetaan muille
 // suhteessa omiin minuutteihin (max 42 min), käyttöastekorjaus poissaolijoiden
 // osuudesta joukkueen tuotannosta, tempokorjaus ottelun ja joukkueen tempon suhteesta.
-export function projectTeam(roster: RosterEntry[], paceFactor: number): PlayerProj[] {
+export function projectTeam(roster: RosterEntry[], paceFactor: number, exact = false): PlayerProj[] {
   const CAP = 42;
+  const dm = (r: RosterEntry) => (r.defMin != null ? r.defMin : r.base.baseMin);
   const active = roster.filter((r) => !r.out);
   const min = new Map<string, number>();
   // Käsin asetetut minuutit kiinteinä, muut skaalataan 240:een (vain rotaatio ≥ 6 min skaalautuu).
   let fixed = 0;
   for (const r of active) if (r.minOverride != null) fixed += r.minOverride;
   const flex = active.filter((r) => r.minOverride == null);
-  const scalable = flex.filter((r) => r.base.baseMin >= 6);
-  const small = flex.filter((r) => r.base.baseMin < 6);
-  for (const r of small) min.set(r.name, r.base.baseMin);
-  const target = Math.max(0, 240 - fixed - small.reduce((s, r) => s + r.base.baseMin, 0));
-  let pool = scalable.map((r) => ({ r, m: r.base.baseMin }));
+  const scalable = exact ? [] : flex.filter((r) => dm(r) >= 6);
+  const small = exact ? flex : flex.filter((r) => dm(r) < 6);
+  for (const r of small) min.set(r.name, dm(r));
+  const target = Math.max(0, 240 - fixed - small.reduce((s, r) => s + dm(r), 0));
+  let pool = scalable.map((r) => ({ r, m: dm(r) }));
   // Skaalaus + katto iteratiivisesti.
   for (let it = 0; it < 6; it++) {
     const capped = pool.filter((x) => x.m >= CAP);
@@ -154,7 +157,7 @@ export function projectTeam(roster: RosterEntry[], paceFactor: number): PlayerPr
     let all = 0;
     let out = 0;
     for (const r of roster) {
-      const v = r.base.baseMin * r.base.rate[k];
+      const v = dm(r) * r.base.rate[k];
       all += v;
       if (r.out) out += v;
     }

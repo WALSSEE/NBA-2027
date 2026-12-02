@@ -22,7 +22,7 @@ import {
   type PlayerProj,
   type StatKey,
 } from "@/lib/props";
-import { looseKey } from "@/lib/prevSeason";
+import { looseKey, canonTeam, teamMinuteScale } from "@/lib/prevSeason";
 
 type Player = { id: string; team: string; name: string; mpg_base: number; active: boolean; out_since: string | null; out_until: string | null };
 type Game = { date: string; home: string; away: string; season_type?: string; home_pace?: number | null; away_pace?: number | null; home_score?: number | null };
@@ -81,6 +81,7 @@ function consensusLine(lines: PropLine[]) {
 export default function PropsPage() {
   const [date, setDate] = useState(todayUs());
   const [open, setOpen] = useState<null | { team: string; name: string; stat: StatKey }>(null);
+  const [usePrev, setUsePrev] = useState(false);
   const [games, setGames] = useState<Game[]>([]);
   const [players, setPlayers] = useState<Player[]>([]);
   const [logs, setLogs] = useState<BoxLog[]>([]);
@@ -130,7 +131,12 @@ export default function PropsPage() {
   useEffect(() => {
     (async () => {
       try {
-        const [s, p] = await Promise.all([fetch("/api/schedule").then((r) => r.json()), fetch("/api/players/import").then((r) => r.json())]);
+        const [s, p, pr] = await Promise.all([
+          fetch("/api/schedule").then((r) => r.json()),
+          fetch("/api/players/import").then((r) => r.json()),
+          fetch("/api/prev-season").then((r) => r.json()).catch(() => ({ rows: [] })),
+        ]);
+        setUsePrev((pr?.rows ?? []).length > 0);
         setGames(s.games ?? []);
         try {
           const st = await fetch("/api/settings").then((r) => r.json());
@@ -187,6 +193,8 @@ export default function PropsPage() {
   }
 
   const league = useMemo(() => leagueRates(logs), [logs]);
+  // Sama minuuttiskaalaus kuin Matchupissa (uusi rakenne: roolipainot skaalataan 240:een).
+  const minuteScale = useMemo(() => (usePrev ? teamMinuteScale(players as any) : {}) as Record<string, number>, [usePrev, players]);
   const findLogs = useMemo(() => indexLogs(logs), [logs]);
   const hasStats = logs.some((l) => l.pts != null);
 
@@ -216,19 +224,24 @@ export default function PropsPage() {
     const roster = players
       .filter((p) => p.team === team)
       .map((p) => {
-        const base = baseFor(findLogs(p.name), date, league, p.active ? Number(p.mpg_base) || 0 : 0);
+        // Oletusminuutit samalla tavalla kuin Matchupissa: mpg_base (vain aktiiviset) × joukkueen skaalaus 240:een.
+        const ct = canonTeam(p.team);
+        const defMin = Math.round((p.active ? Number(p.mpg_base) || 0 : 0) * (ct ? minuteScale[ct] ?? 1 : 1) * 10) / 10;
+        const base = baseFor(findLogs(p.name), date, league, defMin);
         const k = pkey(team, p.name);
         const mOv = minStore[date]?.[p.id];
-        // Matchupissa 0 min = poissa tässä ottelussa.
-        const out = outOv[k] ?? (inStint(p, date) || !p.active || mOv === 0);
-        return { id: p.id, name: p.name, base, out, minOverride: mOv != null && mOv > 0 ? mOv : null };
+        // Matchupissa syötetty minuuttimäärä ratkaisee (0 = ei pelaa); muuten OUT-merkintä.
+        const out = outOv[k] ?? (mOv != null ? mOv === 0 : inStint(p, date) || defMin <= 0);
+        return { id: p.id, name: p.name, base, out, defMin, minOverride: mOv != null && mOv > 0 ? mOv : null };
       })
-      .filter((r) => r.base.baseMin >= 3 || r.minOverride != null);
+      .filter((r) => r.defMin > 0 || r.minOverride != null);
+    // Jos joukkueen minuutteja on muokattu Matchupissa, käytetään niitä sellaisenaan (kuten Matchup).
+    const exact = roster.some((r) => minStore[date]?.[r.id] != null);
     const tp = paceOf(team, date);
     const op = paceOf(opp, date);
     const paceFactor = tp && op ? (tp + op) / 2 / tp : 1;
     const ids = new Map(roster.map((r) => [r.name, r.id]));
-    return projectTeam(roster, paceFactor)
+    return projectTeam(roster, paceFactor, exact)
       .map((p) => ({ ...p, id: ids.get(p.name) ?? "", fromStore: minStore[date]?.[ids.get(p.name) ?? ""] != null }))
       .sort((a, b) => Number(a.out) - Number(b.out) || b.min - a.min);
   }
@@ -570,6 +583,16 @@ export default function PropsPage() {
                     <div key={team}>
                       <div style={{ color: "#94a3b8", fontSize: 12, marginBottom: 4 }}>
                         <Logo team={team} size={16} /> {team}
+                        {(() => {
+                          const tot = rows.reduce((a, r) => a + (r.out ? 0 : r.min), 0);
+                          const manual = rows.some((r) => r.fromStore);
+                          return (
+                            <span style={{ color: Math.abs(tot - 240) > 3 ? "#f87171" : "#64748b", fontSize: 11 }}>
+                              {" "}
+                              · {tot.toFixed(0)}/240 min {manual ? "(Matchupista)" : "(oletus)"}
+                            </span>
+                          );
+                        })()}
                       </div>
                       <table style={{ borderCollapse: "collapse", fontVariantNumeric: "tabular-nums", width: "100%" }}>
                         <thead>

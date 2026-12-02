@@ -11,6 +11,7 @@ import { withRatings, RATING_LABEL, type RatingSource } from "@/lib/ratings";
 import { teamModelFor } from "@/lib/teamModel";
 import { usePathname } from "next/navigation";
 import CupView from "./CupView";
+import { indexLogs } from "@/lib/props";
 
 type TeamStats = {
   id: string;
@@ -1181,6 +1182,64 @@ export default function MatchupPage() {
     setGameMin((prev) => ({ ...prev, ...result }));
   }
 
+  // Minuutit viime peleistä (ESPN box score): painotettu keskiarvo pelaajan 8 viimeisestä
+  // pelatusta ottelusta (uusin painaa eniten), poissaolijat 0, skaalaus 240:een (max 42 min).
+  const [boxRows, setBoxRows] = useState<any[] | null>(null);
+  async function recentMinutes(roster: DbPlayer[]) {
+    let rows = boxRows;
+    if (!rows) {
+      try {
+        const j = await fetch("/api/game-players").then((r) => r.json());
+        if (j.error) throw new Error(j.error);
+        rows = (j.rows ?? []) as any[];
+        setBoxRows(rows);
+      } catch (e: any) {
+        setStatusMsg(`Box scoreja ei saatu: ${e?.message ?? e}. Hae ne Teams-sivulla ("Hae kokoonpanot").`);
+        return;
+      }
+    }
+    const find = indexLogs(rows as any);
+    const ref = gameDate || "9999-12-31";
+    const want: Record<string, number> = {};
+    for (const p of roster) {
+      if (absenceOf(p).out) continue;
+      const played = find(p.name).filter((l) => l.date < ref && l.did_play).slice(-8);
+      let m: number;
+      if (played.length >= 3) {
+        let w = 0;
+        let s = 0;
+        played.reverse().forEach((l, i) => {
+          const wi = Math.pow(0.85, i);
+          w += wi;
+          s += wi * Number(l.minutes);
+        });
+        m = s / w;
+      } else m = baseMin(p);
+      if (m >= 1) want[p.id] = m;
+    }
+    // Skaalaus 240:een, katto 42 min.
+    const CAP = 42;
+    const result: Record<string, number> = {};
+    let pool = Object.entries(want);
+    let tgt = 240;
+    for (let it = 0; it < 10 && pool.length; it++) {
+      const sum = pool.reduce((a, [, m]) => a + m, 0);
+      const capped = pool.filter(([, m]) => (m * tgt) / sum > CAP);
+      if (!capped.length) {
+        for (const [id, m] of pool) result[id] = Math.round(((m * tgt) / sum) * 10) / 10;
+        break;
+      }
+      for (const [id] of capped) {
+        result[id] = CAP;
+        tgt -= CAP;
+      }
+      pool = pool.filter(([id]) => !capped.some(([c]) => c === id));
+    }
+    // Muut rosterin pelaajat 0 (eivät rotaatiossa), poissaolijat jäävät OUT-merkinnälle.
+    for (const p of roster) if (!(p.id in result) && !absenceOf(p).out) result[p.id] = 0;
+    setGameMin((prev) => ({ ...prev, ...result }));
+  }
+
   function resetLineup(team: string, roster: DbPlayer[]) {
     setGameMin((prev) => {
       const next = { ...prev };
@@ -1234,6 +1293,13 @@ export default function MatchupPage() {
             </span>
           )}
           <span style={{ color: minColor }} title={`Puuttuvat minuutit pelaa korvaavan tason pelaaja (O ${REPL_O} / D ${REPL_D} per 100). Skaalaa 240:een jakaa ne sen sijaan rosterin pelaajille.`}>minuutit {lu.total.toFixed(0)}/240{lu.fill > 0.5 ? ` · ${lu.fill.toFixed(0)} min korvaava taso` : ""}</span>
+          <button
+            onClick={() => recentMinutes(roster)}
+            title="Minuutit pelaajan 8 viimeisestä pelistä (uusin painaa eniten), poissaolijat pois, skaalattu 240:een. Säädä sen jälkeen käsin."
+            style={{ ...smallInput, padding: "2px 8px", fontSize: 11, cursor: "pointer", borderColor: "#ca8a04" }}
+          >
+            Viime pelien minuutit
+          </button>
           <button onClick={() => scaleTo240(roster)} style={{ ...smallInput, padding: "2px 8px", fontSize: 11, cursor: "pointer" }}>
             Skaalaa 240:een
           </button>
