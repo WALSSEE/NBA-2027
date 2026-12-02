@@ -50,6 +50,8 @@ type Game = {
   away_pace: number | null;
 };
 
+const EMPTY_MIN: Record<string, number> = {};
+
 type DbPlayer = {
   id: string;
   team: string;
@@ -558,7 +560,18 @@ export default function MatchupPage() {
 
   // Tämän ottelun kokoonpano: pelaajakohtaiset minuutit (ohittaa oletuksen)
   // ja valitut aloittajat per joukkue.
-  const [gameMin, setGameMin] = useState<Record<string, number>>({});
+  // Ottelukohtaiset minuutit tallennetaan päivittäin (app_settings.game_minutes:
+  // { "YYYY-MM-DD": { pelaajaId: min } }), joten ne säilyvät ja Props-välilehti käyttää niitä.
+  const [minStore, setMinStore] = useState<Record<string, Record<string, number>>>({});
+  const minDateKey = gameDate || "";
+  const gameMin = minStore[minDateKey] ?? EMPTY_MIN;
+  const setGameMin = (u: Record<string, number> | ((prev: Record<string, number>) => Record<string, number>)) =>
+    setMinStore((st) => {
+      const cur = st[minDateKey] ?? {};
+      const next = typeof u === "function" ? u(cur) : u;
+      return { ...st, [minDateKey]: next };
+    });
+  const [minStoreLoaded, setMinStoreLoaded] = useState(false);
   const [secret, setSecretState] = useState("");
   // --- Mallin asetukset tietokantaan (app_settings.model): samat kaikilla laitteilla ---
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -570,6 +583,9 @@ export default function MatchupPage() {
       try {
         const j = await fetch("/api/settings").then((r) => r.json());
         if (j.error) setSettingsInfo(`Asetuksia ei saatu tietokannasta: ${j.error}`);
+        const gm = j?.settings?.game_minutes;
+        if (gm && typeof gm === "object") setMinStore(gm);
+        setMinStoreLoaded(true);
         const effShift = Number(j?.settings?.efficiency?.ortgShift);
         if (Number.isFinite(effShift)) setOrtgShift(effShift);
         const m = j?.settings?.model;
@@ -753,6 +769,33 @@ export default function MatchupPage() {
     }, 1200);
     return () => clearTimeout(t);
   }, [modelSettingsJson, settingsLoaded, secret]);
+
+  // Ottelukohtaiset minuutit tietokantaan (viimeiset 21 päivää), viiveellä.
+  const minStoreJson = JSON.stringify(minStore);
+  useEffect(() => {
+    if (!minStoreLoaded || !secret) return;
+    const t = setTimeout(async () => {
+      const cut = new Date(Date.now() - 21 * 86400000).toISOString().slice(0, 10);
+      const value = Object.fromEntries(Object.entries(JSON.parse(minStoreJson) as Record<string, Record<string, number>>).filter(([d]) => d && d >= cut));
+      try {
+        // Yhdistetään tietokannan versioon (Props-välilehti voi tallentaa samaan avaimeen).
+        const cur = await fetch("/api/settings").then((r) => r.json()).catch(() => null);
+        const db = (cur?.settings?.game_minutes ?? {}) as Record<string, Record<string, number>>;
+        const merged: Record<string, Record<string, number>> = {};
+        for (const [d, v] of Object.entries(db)) if (d >= cut) merged[d] = v;
+        for (const [d, v] of Object.entries(value)) merged[d] = v;
+        for (const d of Object.keys(merged)) if (!Object.keys(merged[d]).length) delete merged[d];
+        await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` },
+          body: JSON.stringify({ key: "game_minutes", value: merged }),
+        });
+      } catch {
+        // seuraava muutos yrittää uudelleen
+      }
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [minStoreJson, minStoreLoaded, secret]);
 
   // Kauden lähtötaso (regressio + kesän muutos + win totalit) — sama kuin Teams-sivulla.
   const pre = useMemo(

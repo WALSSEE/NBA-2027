@@ -80,7 +80,7 @@ function consensusLine(lines: PropLine[]) {
 
 export default function PropsPage() {
   const [date, setDate] = useState(todayUs());
-  const [market, setMarket] = useState<StatKey>("pts");
+  const [open, setOpen] = useState<null | { team: string; name: string; stat: StatKey }>(null);
   const [games, setGames] = useState<Game[]>([]);
   const [players, setPlayers] = useState<Player[]>([]);
   const [logs, setLogs] = useState<BoxLog[]>([]);
@@ -91,9 +91,10 @@ export default function PropsPage() {
   const [oddsBusy, setOddsBusy] = useState(false);
   const [secret, setSecret] = useState("");
   const [outOv, setOutOv] = useState<Record<string, boolean>>({});
-  const [minOv, setMinOv] = useState<Record<string, number>>({});
-  const [minEv, setMinEv] = useState(3);
-  const [onlyEv, setOnlyEv] = useState(false);
+  // Ottelukohtaiset minuutit: sama tallennus kuin Matchupissa (app_settings.game_minutes, pelaajan id:llä).
+  const [minStore, setMinStore] = useState<Record<string, Record<string, number>>>({});
+  const [minStoreLoaded, setMinStoreLoaded] = useState(false);
+  const [minDirty, setMinDirty] = useState(0);
   const [phi, setPhi] = useState<Record<StatKey, number>>(() => Object.fromEntries(STAT_KEYS.map((k) => [k, MARKETS[k].phi])) as Record<StatKey, number>);
   const [bets, setBets] = useState<Bet[]>([]);
   const [betMsg, setBetMsg] = useState<string | null>(null);
@@ -131,6 +132,14 @@ export default function PropsPage() {
       try {
         const [s, p] = await Promise.all([fetch("/api/schedule").then((r) => r.json()), fetch("/api/players/import").then((r) => r.json())]);
         setGames(s.games ?? []);
+        try {
+          const st = await fetch("/api/settings").then((r) => r.json());
+          const gm = st?.settings?.game_minutes;
+          if (gm && typeof gm === "object") setMinStore(gm);
+        } catch {
+          // ei tallennettuja minuutteja
+        }
+        setMinStoreLoaded(true);
         setPlayers(p.players ?? []);
         await loadLogs();
       } catch (e: any) {
@@ -142,6 +151,40 @@ export default function PropsPage() {
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Minuuttimuutosten tallennus (yhdistetään tietokannan versioon, jottei Matchupin muutokset katoa).
+  useEffect(() => {
+    if (!minStoreLoaded || !secret || !minDirty) return;
+    const t = setTimeout(async () => {
+      try {
+        const cut = new Date(Date.now() - 21 * 86400000).toISOString().slice(0, 10);
+        const cur = await fetch("/api/settings").then((r) => r.json()).catch(() => null);
+        const db = (cur?.settings?.game_minutes ?? {}) as Record<string, Record<string, number>>;
+        const merged: Record<string, Record<string, number>> = {};
+        for (const [d, v] of Object.entries(db)) if (d >= cut) merged[d] = v;
+        merged[date] = minStore[date] ?? {};
+        for (const d of Object.keys(merged)) if (!Object.keys(merged[d]).length) delete merged[d];
+        await fetch("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${secret}` },
+          body: JSON.stringify({ key: "game_minutes", value: merged }),
+        });
+      } catch {
+        // seuraava muutos yrittää uudelleen
+      }
+    }, 1500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [minDirty]);
+  function setPlayerMin(id: string, v: number | null) {
+    setMinStore((st) => {
+      const day = { ...(st[date] ?? {}) };
+      if (v == null) delete day[id];
+      else day[id] = Math.max(0, v);
+      return { ...st, [date]: day };
+    });
+    setMinDirty((n) => n + 1);
+  }
 
   const league = useMemo(() => leagueRates(logs), [logs]);
   const findLogs = useMemo(() => indexLogs(logs), [logs]);
@@ -169,20 +212,25 @@ export default function PropsPage() {
   const inStint = (p: Player, d: string) => !!p.out_since && d >= p.out_since && (!p.out_until || d < p.out_until);
   const pkey = (team: string, name: string) => `${date}|${team}|${name}`;
 
-  function rosterFor(team: string, opp: string): PlayerProj[] {
+  function rosterFor(team: string, opp: string): (PlayerProj & { id: string; fromStore: boolean })[] {
     const roster = players
       .filter((p) => p.team === team)
       .map((p) => {
         const base = baseFor(findLogs(p.name), date, league, p.active ? Number(p.mpg_base) || 0 : 0);
         const k = pkey(team, p.name);
-        const out = outOv[k] ?? (inStint(p, date) || !p.active);
-        return { name: p.name, base, out, minOverride: minOv[k] ?? null };
+        const mOv = minStore[date]?.[p.id];
+        // Matchupissa 0 min = poissa tässä ottelussa.
+        const out = outOv[k] ?? (inStint(p, date) || !p.active || mOv === 0);
+        return { id: p.id, name: p.name, base, out, minOverride: mOv != null && mOv > 0 ? mOv : null };
       })
       .filter((r) => r.base.baseMin >= 3 || r.minOverride != null);
     const tp = paceOf(team, date);
     const op = paceOf(opp, date);
     const paceFactor = tp && op ? (tp + op) / 2 / tp : 1;
-    return projectTeam(roster, paceFactor).sort((a, b) => Number(a.out) - Number(b.out) || b.min - a.min);
+    const ids = new Map(roster.map((r) => [r.name, r.id]));
+    return projectTeam(roster, paceFactor)
+      .map((p) => ({ ...p, id: ids.get(p.name) ?? "", fromStore: minStore[date]?.[ids.get(p.name) ?? ""] != null }))
+      .sort((a, b) => Number(a.out) - Number(b.out) || b.min - a.min);
   }
 
   // Kertoimet pelaajittain (nimi → markkina → linjat).
@@ -255,7 +303,7 @@ export default function PropsPage() {
     }
   }
 
-  async function track(p: PlayerProj, team: string, ev0: PropEvent, side: "over" | "under", line: PropLine, prob: number) {
+  async function track(p: PlayerProj, team: string, ev0: PropEvent, side: "over" | "under", line: PropLine, prob: number, market: StatKey) {
     if (!secret) {
       setBetMsg("Seuranta vaatii CRON_SECRETin (alla).");
       return;
@@ -356,6 +404,82 @@ export default function PropsPage() {
     }
   }
 
+  // Avatun pelaajan over/under-taulukko: linjat ennusteen ympäriltä (+ bookkerien linja, jos haettu).
+  function lineDetail(p: PlayerProj, team: string, stat: StatKey) {
+    const mu = p.mean[stat];
+    const f = phi[stat];
+    const span = stat === "pts" ? 4 : stat === "fg3m" ? 2 : 3;
+    const center = Math.floor(mu);
+    const set = new Set<number>();
+    for (let i = -span; i <= span; i++) {
+      const l = center + i + 0.5;
+      if (l > 0) set.add(l);
+    }
+    const o = oddsIndex(p.name);
+    const bookLines = o?.lines[stat] ?? [];
+    const c = consensusLine(bookLines);
+    if (c) set.add(c.point);
+    const lineList = Array.from(set).sort((a, b) => a - b);
+    const fair = (x: number) => (x > 0.001 ? (1 / x).toFixed(2) : "—");
+    return (
+      <div>
+        <div style={{ color: "#94a3b8", fontSize: 12, marginBottom: 6 }}>
+          {p.name} · {MARKETS[stat].label}: ennuste <strong style={{ color: "#e2e8f0" }}>{mu.toFixed(1)}</strong> ({p.min.toFixed(0)} min) · kauden ka.{" "}
+          {p.base.avg[stat].toFixed(1)} ({p.base.games} peliä)
+        </div>
+        <table style={{ borderCollapse: "collapse", fontVariantNumeric: "tabular-nums" }}>
+          <thead>
+            <tr>
+              <th style={{ ...th, textAlign: "left" }}>Linja</th>
+              <th style={th}>Over</th>
+              <th style={th}>Under</th>
+              <th style={th}>Reilu O / U</th>
+              {c && <th style={th}>Bookkeri</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {lineList.map((l) => {
+              const pr = overUnder(l, mu, f);
+              const isBook = c && l === c.point;
+              const evO = isBook ? ev(pr.over, pr.push, c!.bestO.over) : null;
+              const evU = isBook ? ev(pr.under, pr.push, c!.bestU.under) : null;
+              const strong = (x: number) => (x >= 0.55 ? "#4ade80" : x <= 0.45 ? "#94a3b8" : "#e2e8f0");
+              return (
+                <tr key={l} style={{ borderTop: "1px solid #1e293b", background: isBook ? "#1e3a2f" : undefined }}>
+                  <td style={{ ...td, textAlign: "left", fontWeight: isBook ? 700 : 400 }}>
+                    {l}
+                    {isBook && <span style={{ color: "#4ade80", fontSize: 10 }}> markkina</span>}
+                  </td>
+                  <td style={{ ...td, color: strong(pr.over) }}>{pc(pr.over)}</td>
+                  <td style={{ ...td, color: strong(pr.under) }}>{pc(pr.under)}</td>
+                  <td style={{ ...td, color: "#64748b" }}>
+                    {fair(pr.over)} / {fair(pr.under)}
+                  </td>
+                  {c && (
+                    <td style={td}>
+                      {isBook && o && (
+                        <span>
+                          O {c!.bestO.over.toFixed(2)} <span style={{ color: evO! > 0 ? "#4ade80" : "#64748b" }}>({sgPct(evO!)})</span> · U {c!.bestU.under.toFixed(2)}{" "}
+                          <span style={{ color: evU! > 0 ? "#4ade80" : "#64748b" }}>({sgPct(evU!)})</span>{" "}
+                          <button onClick={() => track(p, team, o.ev, "over", c!.bestO, pr.over, stat)} style={{ ...btn, padding: "1px 6px", fontSize: 11 }}>
+                            +O
+                          </button>{" "}
+                          <button onClick={() => track(p, team, o.ev, "under", c!.bestU, pr.under, stat)} style={{ ...btn, padding: "1px 6px", fontSize: 11 }}>
+                            +U
+                          </button>
+                        </span>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
   const card = { background: "#111827", border: "1px solid #1f2937", borderRadius: 12, padding: 14, marginBottom: 14 };
   const input = { background: "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, padding: "4px 6px", fontSize: 12 };
   const btn = { ...input, cursor: "pointer", padding: "5px 10px" };
@@ -383,9 +507,8 @@ export default function PropsPage() {
     <div style={{ padding: "20px clamp(12px, 3vw, 20px)", fontFamily: "system-ui", background: "#0f172a", color: "#e2e8f0", minHeight: "100vh", fontSize: 13 }}>
       <h2 style={{ fontSize: 18, margin: "0 0 4px" }}>Props — pelaajavedot</h2>
       <div style={{ color: "#94a3b8", fontSize: 12, marginBottom: 12, maxWidth: 980, lineHeight: 1.5 }}>
-        Ennuste = minuutit × per minuutti -taso × käyttöastekorjaus (poissaolijoiden osuus) × tempo. Minuutit painottavat viimeisiä
-        pelejä, tasot koko kautta (kutistettu liigan tasoon pienellä otoksella). Poissaolot tulevat Matchupin OUT-merkinnöistä;
-        muuta niitä tai minuutteja suoraan taulukossa. Pelaa ensin paperilla: seuraa vetoja ja katso CLV ennen oikeaa rahaa.
+        Ennusteet pisteille, levypalloille, syötöille ja kolmosille. Minuutit tulevat Matchupista (keltainen) tai mallista, poissaolot
+        Matchupin OUT-merkinnöistä. Pelaa ensin paperilla ja seuraa CLV:tä.
       </div>
       {error && <div style={{ color: "#f87171", marginBottom: 10 }}>Virhe: {error}</div>}
       {!loading && !hasStats && (
@@ -421,162 +544,104 @@ export default function PropsPage() {
 
       {!loading && tab === "proj" && (
         <>
-          <div style={{ ...card, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={input} />
-            {STAT_KEYS.map((k) => (
-              <button key={k} onClick={() => setMarket(k)} style={{ ...btn, background: market === k ? "#2563eb" : "#1e293b", border: "none" }}>
-                {MARKETS[k].label}
-              </button>
-            ))}
-            <button onClick={() => fetchOdds(false)} disabled={oddsBusy} style={{ ...btn, background: "#065f46", border: "none" }}>
-              {oddsBusy ? "Haetaan..." : "Hae kertoimet"}
+          <div style={{ ...card, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", padding: 10 }}>
+            <input type="date" value={date} onChange={(e) => { setDate(e.target.value); setOpen(null); }} style={input} />
+            <button onClick={() => fetchOdds(false)} disabled={oddsBusy} style={btn} title="Bookkerien linjat näkyvät avatussa pelaajassa (kuluttaa krediittejä)">
+              {oddsBusy ? "Haetaan..." : odds.length ? "Päivitä kertoimet" : "Hae kertoimet"}
             </button>
-            <button onClick={() => fetchOdds(true)} disabled={oddsBusy} style={btn} title="Ohittaa 10 min välimuistin (kuluttaa krediittejä)">
-              Päivitä
-            </button>
-            <label style={{ color: "#94a3b8", fontSize: 12 }}>
-              Min EV{" "}
-              <input value={minEv} onChange={(e) => setMinEv(Number(e.target.value.replace(",", ".")) || 0)} style={{ ...input, width: 36 }} /> %
-            </label>
-            <label style={{ color: "#94a3b8", fontSize: 12, display: "flex", gap: 4, alignItems: "center" }}>
-              <input type="checkbox" checked={onlyEv} onChange={(e) => setOnlyEv(e.target.checked)} /> Vain EV ≥ min
-            </label>
-            <span style={{ color: "#64748b", fontSize: 11 }}>φ {phi[market].toFixed(2)}</span>
+            <span style={{ color: "#64748b", fontSize: 11 }}>Klikkaa lukua, niin näet over/under-todennäköisyydet linjoille.</span>
           </div>
           {oddsMsg && <div style={{ color: "#94a3b8", fontSize: 12, marginBottom: 8 }}>{oddsMsg}</div>}
           {betMsg && <div style={{ color: "#4ade80", fontSize: 12, marginBottom: 8 }}>{betMsg}</div>}
           {dayGames.length === 0 && <div style={{ color: "#64748b" }}>Ei otteluita tälle päivälle.</div>}
 
-          {dayGames.map((g) => {
-            const ev0 = odds.find((e) => e.home === g.home && e.away === g.away);
-            return (
-              <div key={`${g.home}-${g.away}`} style={card}>
-                <div style={{ fontWeight: 600, marginBottom: 8 }}>
-                  <Logo team={g.away} /> {g.away} @ <Logo team={g.home} /> {g.home}
-                  {ev0 && <span style={{ color: "#64748b", fontWeight: 400, fontSize: 11 }}> · {new Date(ev0.commence).toLocaleString("fi-FI", { weekday: "short", hour: "2-digit", minute: "2-digit" })}</span>}
-                </div>
-                <div style={{ overflowX: "auto" }}>
-                  <table style={{ borderCollapse: "collapse", fontVariantNumeric: "tabular-nums", width: "100%" }}>
-                    <thead>
-                      <tr>
-                        <th style={{ ...th, textAlign: "left" }}>Pelaaja</th>
-                        <th style={th}>Poissa</th>
-                        <th style={th}>Min</th>
-                        <th style={th} title="Kauden keskiarvo per peli">Kausi</th>
-                        <th style={th}>Ennuste</th>
-                        <th style={th}>Linja</th>
-                        <th style={th}>Over (paras)</th>
-                        <th style={th}>P(over)</th>
-                        <th style={th}>EV over</th>
-                        <th style={th}>Under (paras)</th>
-                        <th style={th}>P(under)</th>
-                        <th style={th}>EV under</th>
-                        <th style={th}></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {[g.away, g.home].map((team) => {
-                        const opp = team === g.home ? g.away : g.home;
-                        const rows = rosterFor(team, opp);
-                        return (
-                          <Fragment key={team}>
-                            <tr>
-                              <td colSpan={13} style={{ padding: "8px 6px 4px", color: "#94a3b8", fontSize: 12 }}>
-                                <Logo team={team} size={16} /> {team}
-                              </td>
-                            </tr>
-                            {rows.map((p) => {
-                              const k = pkey(team, p.name);
-                              const o = oddsIndex(p.name);
-                              const lines = o?.lines[market] ?? [];
-                              const c = consensusLine(lines);
-                              const mu = p.mean[market];
-                              const pr = c ? overUnder(c.point, mu, phi[market]) : null;
-                              const evO = c && pr ? ev(pr.over, pr.push, c.bestO.over) : null;
-                              const evU = c && pr ? ev(pr.under, pr.push, c.bestU.under) : null;
-                              const best = Math.max(evO ?? -1, evU ?? -1);
-                              if (onlyEv && best * 100 < minEv) return null;
-                              if (p.out && !c) {
-                                return (
-                                  <tr key={p.name} style={{ borderTop: "1px solid #1e293b", color: "#475569" }}>
-                                    <td style={{ ...td, textAlign: "left" }}>{p.name}</td>
-                                    <td style={td}>
-                                      <input type="checkbox" checked onChange={() => setOutOv({ ...outOv, [k]: false })} />
-                                    </td>
-                                    <td colSpan={11} style={{ ...td, textAlign: "left", fontSize: 11 }}>
-                                      poissa · kausi {p.base.seasonMin.toFixed(1)} min
-                                    </td>
-                                  </tr>
-                                );
-                              }
-                              const hl = (x: number | null) => (x != null && x * 100 >= minEv ? "#4ade80" : x != null && x < 0 ? "#64748b" : "#e2e8f0");
-                              return (
-                                <tr key={p.name} style={{ borderTop: "1px solid #1e293b", opacity: p.out ? 0.5 : 1 }}>
+          {dayGames.map((g) => (
+            <div key={`${g.home}-${g.away}`} style={card}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                <Logo team={g.away} /> {short(g.away)} @ <Logo team={g.home} /> {short(g.home)}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))", gap: 14 }}>
+                {[g.away, g.home].map((team) => {
+                  const opp = team === g.home ? g.away : g.home;
+                  const rows = rosterFor(team, opp);
+                  const playing = rows.filter((r) => !r.out && r.min >= 1);
+                  const outs = rows.filter((r) => r.out);
+                  return (
+                    <div key={team}>
+                      <div style={{ color: "#94a3b8", fontSize: 12, marginBottom: 4 }}>
+                        <Logo team={team} size={16} /> {team}
+                      </div>
+                      <table style={{ borderCollapse: "collapse", fontVariantNumeric: "tabular-nums", width: "100%" }}>
+                        <thead>
+                          <tr>
+                            <th style={{ ...th, textAlign: "left" }}>Pelaaja</th>
+                            <th style={th}>Min</th>
+                            {STAT_KEYS.map((k) => (
+                              <th key={k} style={th}>
+                                {MARKETS[k].short}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {playing.map((p) => {
+                            const isOpen = open?.team === team && open?.name === p.name;
+                            return (
+                              <Fragment key={p.name}>
+                                <tr style={{ borderTop: "1px solid #1e293b", background: isOpen ? "#172033" : undefined }}>
                                   <td style={{ ...td, textAlign: "left", color: "#e2e8f0" }}>
                                     {p.name}
-                                    {p.usage[market] > 1.02 && <span style={{ color: "#fbbf24", fontSize: 10 }}> ↑{((p.usage[market] - 1) * 100).toFixed(0)} %</span>}
-                                    {p.base.games < 5 && <span style={{ color: "#64748b", fontSize: 10 }}> ({p.base.games} p.)</span>}
+                                    {p.usage.pts > 1.02 && <span style={{ color: "#fbbf24", fontSize: 10 }} title="Käyttöaste nousee poissaolojen takia"> ↑</span>}
                                   </td>
-                                  <td style={td}>
-                                    <input type="checkbox" checked={p.out} onChange={(e) => setOutOv({ ...outOv, [k]: e.target.checked })} />
+                                  <td style={{ ...td, color: p.fromStore ? "#fbbf24" : "#94a3b8" }} title={p.fromStore ? "Matchupissa syötetty" : "Mallin ennuste"}>
+                                    {p.min.toFixed(0)}
                                   </td>
-                                  <td style={td}>
-                                    <input
-                                      value={minOv[k] ?? ""}
-                                      placeholder={p.min.toFixed(1)}
-                                      onChange={(e) => {
-                                        const v = e.target.value.trim();
-                                        const n = { ...minOv };
-                                        if (v === "") delete n[k];
-                                        else if (Number.isFinite(Number(v.replace(",", ".")))) n[k] = Number(v.replace(",", "."));
-                                        setMinOv(n);
-                                      }}
-                                      style={{ ...input, width: 44, textAlign: "right" }}
-                                    />
-                                  </td>
-                                  <td style={{ ...td, color: "#64748b" }}>{p.base.avg[market].toFixed(1)}</td>
-                                  <td style={{ ...td, fontWeight: 600 }}>{mu.toFixed(1)}</td>
-                                  <td style={td}>
-                                    {c ? (
-                                      <>
-                                        {c.point}
-                                        <span style={{ color: "#64748b", fontSize: 10 }}> ({c.n}/{c.books})</span>
-                                        {c.pin && c.pin.point !== c.point && <span style={{ color: "#94a3b8", fontSize: 10 }}> Pin {c.pin.point}</span>}
-                                      </>
-                                    ) : (
-                                      <span style={{ color: "#475569" }}>—</span>
-                                    )}
-                                  </td>
-                                  <td style={td}>{c ? <span title={c.bestO.bookTitle}>{c.bestO.over.toFixed(2)} <span style={{ color: "#64748b", fontSize: 10 }}>{c.bestO.bookTitle.slice(0, 10)}</span></span> : ""}</td>
-                                  <td style={td}>{pr ? pc(pr.over) : ""}</td>
-                                  <td style={{ ...td, color: hl(evO) }}>{evO != null ? sgPct(evO) : ""}</td>
-                                  <td style={td}>{c ? <span title={c.bestU.bookTitle}>{c.bestU.under.toFixed(2)} <span style={{ color: "#64748b", fontSize: 10 }}>{c.bestU.bookTitle.slice(0, 10)}</span></span> : ""}</td>
-                                  <td style={td}>{pr ? pc(pr.under) : ""}</td>
-                                  <td style={{ ...td, color: hl(evU) }}>{evU != null ? sgPct(evU) : ""}</td>
-                                  <td style={td}>
-                                    {c && o && pr && (
-                                      <>
-                                        <button onClick={() => track(p, team, o.ev, "over", c.bestO, pr.over)} style={{ ...btn, padding: "2px 6px", fontSize: 11 }} title="Seuraa over">
-                                          +O
-                                        </button>{" "}
-                                        <button onClick={() => track(p, team, o.ev, "under", c.bestU, pr.under)} style={{ ...btn, padding: "2px 6px", fontSize: 11 }} title="Seuraa under">
-                                          +U
+                                  {STAT_KEYS.map((k) => {
+                                    const sel = isOpen && open?.stat === k;
+                                    return (
+                                      <td key={k} style={td}>
+                                        <button
+                                          onClick={() => setOpen(sel ? null : { team, name: p.name, stat: k })}
+                                          style={{
+                                            background: sel ? "#2563eb" : "transparent",
+                                            color: "#e2e8f0",
+                                            border: "1px solid " + (sel ? "#2563eb" : "#1e293b"),
+                                            borderRadius: 5,
+                                            padding: "2px 7px",
+                                            cursor: "pointer",
+                                            fontSize: 13,
+                                            fontVariantNumeric: "tabular-nums",
+                                          }}
+                                        >
+                                          {p.mean[k].toFixed(1)}
                                         </button>
-                                      </>
-                                    )}
-                                  </td>
+                                      </td>
+                                    );
+                                  })}
                                 </tr>
-                              );
-                            })}
-                          </Fragment>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                                {isOpen && open && (
+                                  <tr>
+                                    <td colSpan={2 + STAT_KEYS.length} style={{ padding: "6px 6px 10px", background: "#172033" }}>
+                                      {lineDetail(p, team, open.stat)}
+                                    </td>
+                                  </tr>
+                                )}
+                              </Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                      {outs.length > 0 && (
+                        <div style={{ color: "#64748b", fontSize: 11, marginTop: 4 }}>
+                          Poissa: {outs.map((o) => o.name).join(", ")}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
+            </div>
+          ))}
         </>
       )}
 
