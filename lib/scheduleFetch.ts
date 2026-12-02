@@ -266,7 +266,22 @@ export async function fetchPreseasonHistory(startYears: number[], withPace = tru
 
 // ---------------------------------------------------------------------------
 // Ottelukohtaiset kokoonpanot (kuka pelasi, minuutit) ESPN:n box scoresta.
-export type BoxPlayer = { team: string; player_name: string; espn_id: string | null; minutes: number; did_play: boolean; starter: boolean; reason: string | null };
+export type BoxPlayer = {
+  team: string;
+  player_name: string;
+  espn_id: string | null;
+  minutes: number;
+  did_play: boolean;
+  starter: boolean;
+  reason: string | null;
+  pts: number | null;
+  reb: number | null;
+  ast: number | null;
+  fg3m: number | null;
+  fg3a: number | null;
+  fga: number | null;
+  fta: number | null;
+};
 export type BoxGame = { espnId: string; date: string; home: string; away: string; players: BoxPlayer[] };
 
 function parseMinutes(v: any): number {
@@ -291,11 +306,30 @@ export function parseBoxPlayers(box: any): BoxPlayer[] {
       const names: string[] = (st.names ?? st.labels ?? []).map((k: any) => String(k).toUpperCase());
       let mi = keys.indexOf("minutes");
       if (mi < 0) mi = names.indexOf("MIN");
+      // Tilastosarakkeet: nimi (PTS, REB, AST, 3PT "made-att", FG, FT) tai avain.
+      const col = (name: string, key: string) => {
+        const i = names.indexOf(name);
+        return i >= 0 ? i : keys.findIndex((k) => k === key.toLowerCase() || k.startsWith(key.toLowerCase()));
+      };
+      const ci = {
+        pts: col("PTS", "points"),
+        reb: col("REB", "rebounds"),
+        ast: col("AST", "assists"),
+        fg3: col("3PT", "threePointFieldGoalsMade"),
+        fg: col("FG", "fieldGoalsMade"),
+        ft: col("FT", "freeThrowsMade"),
+      };
       for (const a of st.athletes ?? []) {
         const name = a?.athlete?.displayName ?? a?.athlete?.fullName ?? a?.athlete?.shortName;
         if (!name) continue;
         const stats: any[] = a.stats ?? [];
         const minutes = a.didNotPlay || mi < 0 || !stats.length ? 0 : parseMinutes(stats[mi]);
+        const played = !a.didNotPlay && minutes > 0;
+        const num = (i: number, part = 0): number | null => {
+          if (!played || i < 0 || stats[i] == null) return played ? 0 : null;
+          const v = parseFloat(String(stats[i]).split("-")[part]);
+          return Number.isFinite(v) ? v : 0;
+        };
         out.push({
           team,
           player_name: String(name),
@@ -304,6 +338,13 @@ export function parseBoxPlayers(box: any): BoxPlayer[] {
           did_play: !a.didNotPlay && minutes > 0,
           starter: !!a.starter,
           reason: a.reason ? String(a.reason) : null,
+          pts: num(ci.pts),
+          reb: num(ci.reb),
+          ast: num(ci.ast),
+          fg3m: num(ci.fg3, 0),
+          fg3a: num(ci.fg3, 1),
+          fga: num(ci.fg, 1),
+          fta: num(ci.ft, 1),
         });
       }
     }

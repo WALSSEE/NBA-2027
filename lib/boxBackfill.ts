@@ -18,17 +18,32 @@ export async function backfillBoxPlayers(supabase: any, season: string, maxDates
       .range(a, b)
   );
   if (error) throw new Error(error.message);
-  const { data: have, error: e2 } = await fetchAll((a, b) => supabase.from("game_players").select("date, team").gte("date", seasonStart).range(a, b));
+  // pts-sarake (add_props.sql): päivät, joilta tilastot puuttuvat, haetaan uudelleen.
+  let withStats = true;
+  let { data: have, error: e2 } = await fetchAll((a, b) => supabase.from("game_players").select("date, team, did_play, pts").gte("date", seasonStart).range(a, b));
+  if (e2 && /pts/.test(e2.message)) {
+    withStats = false;
+    ({ data: have, error: e2 } = await fetchAll((a, b) => supabase.from("game_players").select("date, team").gte("date", seasonStart).range(a, b)));
+  }
   if (e2) throw new Error(`${e2.message}. Onko supabase/add_game_players.sql ajettu?`);
   const haveKey = new Set((have ?? []).map((r: any) => `${r.date}|${r.team}`));
-  const missingDates = Array.from(new Set((played ?? []).filter((g: any) => !haveKey.has(`${g.date}|${g.home}`) || !haveKey.has(`${g.date}|${g.away}`)).map((g: any) => g.date))).sort();
+  const noStats = new Set(withStats ? (have ?? []).filter((r: any) => r.did_play && r.pts == null).map((r: any) => r.date) : []);
+  const missingDates = Array.from(
+    new Set((played ?? []).filter((g: any) => !haveKey.has(`${g.date}|${g.home}`) || !haveKey.has(`${g.date}|${g.away}`) || noStats.has(g.date)).map((g: any) => g.date))
+  ).sort();
   const dates = missingDates.slice(0, maxDates);
   const log: string[] = [];
   let rows = 0;
   for (const date of dates) {
     try {
       const games = await fetchBoxPlayersForDate(date);
-      const ins = games.flatMap((g) => g.players.map((p) => ({ date, home: g.home, away: g.away, ...p })));
+      const ins = games.flatMap((g) =>
+        g.players.map((p) => {
+          const row: Record<string, unknown> = { date, home: g.home, away: g.away, ...p };
+          if (!withStats) for (const k of ["pts", "reb", "ast", "fg3m", "fg3a", "fga", "fta"]) delete row[k];
+          return row;
+        })
+      );
       if (ins.length) {
         const { error: e3 } = await supabase.from("game_players").upsert(ins, { onConflict: "date,team,player_name" });
         if (e3) log.push(`${date}: ${e3.message}`);
