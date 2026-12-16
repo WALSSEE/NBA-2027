@@ -27,6 +27,7 @@ export type PreSettings = {
   paceShift?: number; // kauden alun tempotason korjaus (possessioita, kaikille joukkueille)
   ratingSource?: "epm" | "darko" | "avg"; // pelaaja-arvioiden lähde
   injuryAdj?: boolean; // odotetut poissaolot (kaikki rotaatiopelaajat) kauden tasoon ja simulaatioon; oletus päällä
+  oppAdj?: boolean; // vastustajakorjatut ottelukohtaiset luvut EWMA:han (lib/teamModel)
 };
 export const DEFAULT_PRE_SETTINGS: PreSettings = {
   blendWeight: 100,
@@ -239,6 +240,7 @@ export async function loadPreSettingsRemote(): Promise<PreSettings> {
       paceShift: typeof m.paceShift === "number" ? m.paceShift : local.paceShift,
       ratingSource: m.ratingSource === "epm" || m.ratingSource === "darko" || m.ratingSource === "avg" ? m.ratingSource : "avg",
       injuryAdj: typeof m.injuryAdj === "boolean" ? m.injuryAdj : true,
+      oppAdj: m.oppAdj === true,
     };
   } catch {
     return local;

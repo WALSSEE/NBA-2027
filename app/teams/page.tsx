@@ -6,7 +6,8 @@ import { computePreseason, loadPreSettings, loadPreSettingsRemote, DEFAULT_PRE_S
 import type { PrevRow } from "@/lib/prevSeason";
 import { withRatings } from "@/lib/ratings";
 import SourceCompare from "./SourceCompare";
-import { teamModelFor, gamesByTeamFrom, seasonStartFrom, type TxRow } from "@/lib/teamModel";
+import { teamModelFor, gamesByTeamFrom, seasonStartFrom, opponentAdjustedByTeam, priorsFromPre, type TxRow } from "@/lib/teamModel";
+import { makeLineupDelta } from "@/lib/lineupDelta";
 import { runBacktest, type BtResult, type GamePlayerRow } from "@/lib/backtest";
 
 type TeamStats = {
@@ -174,6 +175,8 @@ export default function TeamsPage() {
   const [alphas, setAlphas] = useState({ alpha: 0.05, paceAlpha: 0.08 });
   const [modelOpts, setModelOpts] = useState<any>({});
   const [bt, setBt] = useState<BtResult | null>(null);
+  const [btCmp, setBtCmp] = useState<{ off: BtResult; on: BtResult } | null>(null);
+  const [paSweep, setPaSweep] = useState<{ pa: number; off: BtResult | null; on: BtResult | null }[] | null>(null);
   const [btOpen, setBtOpen] = useState(false);
   const [gpRows, setGpRows] = useState<GamePlayerRow[]>([]);
   const [useLineups, setUseLineups] = useState(true);
@@ -303,9 +306,10 @@ export default function TeamsPage() {
   // Mallin luvut ilman käsin säätöä (sama laskenta kuin Matchupissa, ilman ottelukohtaista kokoonpanoa).
   const modelBase = useMemo(() => {
     if (!pre) return {} as Record<string, { gp: number; o: number; d: number; p: number }>;
-    const byTeam = gamesByTeamFrom(games);
-    const seasonStart = seasonStartFrom(games);
     const today = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+    const ld = preSettings.oppAdj && gpRows.length ? makeLineupDelta(withRatings(players, preSettings.ratingSource ?? "avg") as any, gpRows as any) : null;
+    const byTeam = preSettings.oppAdj ? opponentAdjustedByTeam(gamesByTeamFrom(games), "9999-12-31", priorsFromPre(pre.byTeam as any), 8, 25, ld) : gamesByTeamFrom(games);
+    const seasonStart = seasonStartFrom(games);
     const out: Record<string, { gp: number; o: number; d: number; p: number }> = {};
     for (const t of ALL_TEAMS) {
       const pr = pre.byTeam[t];
@@ -322,7 +326,7 @@ export default function TeamsPage() {
       out[t] = { gp: tm.gamesPlayed, o: tm.modelOrtg, d: tm.modelDrtg, p: tm.paceActual };
     }
     return out;
-  }, [pre, games, transactions, alphas, prevRows]);
+  }, [pre, games, transactions, alphas, prevRows, preSettings.oppAdj, gpRows, players]);
   // Lopullinen luku = malli + säätö. rowsFrom = tallennetut (järjestys) tai muokatut (näyttö).
   const modelVal = (team: string, key: ModelKey, src: Record<string, TeamStats> = rows): number | null => {
     const b = modelBase[team];
@@ -356,12 +360,13 @@ export default function TeamsPage() {
     if (!pre) return;
     const homeAdv: Record<string, number> = {};
     for (const t of Object.values(saved)) homeAdv[t.team] = Number(t.home_adv) || 0;
-    const r = runBacktest({
+    const run = (oppAdj: boolean, paceAlpha = alphas.paceAlpha) => runBacktest({
+      oppAdj,
       games,
       preByTeam: pre.byTeam as any,
       transactions,
       alpha: alphas.alpha,
-      paceAlpha: alphas.paceAlpha,
+      paceAlpha,
       usePrev: prevRows.length > 0,
       homeAdv,
       paceMethod: modelOpts.paceMethod,
@@ -370,6 +375,15 @@ export default function TeamsPage() {
       b2bPaceAdj: typeof modelOpts.b2bPaceAdj === "number" ? modelOpts.b2bPaceAdj : undefined,
       lineups: useLineups && gpRows.length ? { players: withRatings(players, preSettings.ratingSource ?? "avg"), rows: gpRows } : null,
     });
+    // Ajetaan molemmat (ilman / vastustajakorjauksella) vertailua varten.
+    const off = run(false);
+    const on = run(true);
+    setBtCmp(off && on ? { off, on } : null);
+    // Tempon α: kuinka paljon viime pelit painavat (vain tempo; ORTG/DRTG ennallaan).
+    const sweep: { pa: number; off: BtResult | null; on: BtResult | null }[] = [];
+    for (const pa of [0.05, 0.08, 0.12, 0.15, 0.2, 0.25, 0.3]) sweep.push({ pa, off: run(false, pa), on: run(true, pa) });
+    setPaSweep(sweep);
+    const r = preSettings.oppAdj ? on : off;
     setBt(r);
     setBtOpen(true);
   }
@@ -677,6 +691,69 @@ export default function TeamsPage() {
         </div>
         {bt && btOpen && (
           <div style={{ marginTop: 10 }}>
+            {btCmp && (
+              <div style={{ marginBottom: 10, padding: "8px 10px", border: "1px solid #334155", borderRadius: 6, color: "#cbd5e1" }}>
+                <strong style={{ color: "#e2e8f0" }}>Vastustajakorjaus</strong> (käytössä: {preSettings.oppAdj ? "päällä" : "pois"} — vaihda Matchupin asetuksista)
+                <table style={{ borderCollapse: "collapse", marginTop: 6, fontVariantNumeric: "tabular-nums" }}>
+                  <thead>
+                    <tr style={{ color: "#94a3b8" }}>
+                      <th style={{ textAlign: "left", padding: "2px 10px 2px 0" }}></th>
+                      <th style={{ textAlign: "right", padding: "2px 10px" }}>Total MAE</th>
+                      <th style={{ textAlign: "right", padding: "2px 10px" }}>Total bias</th>
+                      <th style={{ textAlign: "right", padding: "2px 10px" }}>Marginaali MAE</th>
+                      <th style={{ textAlign: "right", padding: "2px 10px" }}>Viim. 14 pv total-bias</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {([["Ilman", btCmp.off], ["Vastustajakorjattu", btCmp.on]] as [string, BtResult][]).map(([label, r]) => {
+                      const better = (a: number, b: number) => (a < b - 0.005 ? "#4ade80" : "#e2e8f0");
+                      const other = r === btCmp.on ? btCmp.off : btCmp.on;
+                      return (
+                        <tr key={label}>
+                          <td style={{ padding: "2px 10px 2px 0" }}>{label}</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px", color: better(r.totalMae, other.totalMae) }}>{r.totalMae.toFixed(2)}</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px" }}>{r.totalBias > 0 ? "+" : ""}{r.totalBias.toFixed(2)}</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px", color: better(r.marginMae, other.marginMae) }}>{r.marginMae.toFixed(2)}</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px" }}>{r.recent ? `${r.recent.totalBias > 0 ? "+" : ""}${r.recent.totalBias.toFixed(2)}` : "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {paSweep && (() => {
+              const best = (k: "off" | "on") => Math.min(...paSweep.map((x) => x[k]?.totalMae ?? 99));
+              const bOff = best("off");
+              const bOn = best("on");
+              const w10 = (pa: number) => Math.round((1 - Math.pow(1 - pa, 10)) * 100);
+              return (
+                <div style={{ marginBottom: 10, padding: "8px 10px", border: "1px solid #334155", borderRadius: 6, color: "#cbd5e1" }}>
+                  <strong style={{ color: "#e2e8f0" }}>Tempon α</strong> — kuinka paljon viime pelit painavat tempossa (nyt {alphas.paceAlpha.toFixed(2)}; vaihda Matchupin
+                  asetuksista). Total MAE, pienin vihreällä.
+                  <table style={{ borderCollapse: "collapse", marginTop: 6, fontVariantNumeric: "tabular-nums" }}>
+                    <thead>
+                      <tr style={{ color: "#94a3b8" }}>
+                        <th style={{ textAlign: "left", padding: "2px 10px 2px 0" }}>α</th>
+                        <th style={{ textAlign: "right", padding: "2px 10px" }}>10 viim. pelin paino</th>
+                        <th style={{ textAlign: "right", padding: "2px 10px" }}>Ilman korjausta</th>
+                        <th style={{ textAlign: "right", padding: "2px 10px" }}>Vastustajakorjattu</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {paSweep.map((x) => (
+                        <tr key={x.pa} style={{ fontWeight: Math.abs(x.pa - alphas.paceAlpha) < 0.001 ? 700 : 400 }}>
+                          <td style={{ padding: "2px 10px 2px 0" }}>{x.pa.toFixed(2)}</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px", color: "#94a3b8" }}>{w10(x.pa)} %</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px", color: x.off && x.off.totalMae <= bOff + 0.001 ? "#4ade80" : "#e2e8f0" }}>{x.off ? x.off.totalMae.toFixed(2) : "—"}</td>
+                          <td style={{ textAlign: "right", padding: "2px 10px", color: x.on && x.on.totalMae <= bOn + 0.001 ? "#4ade80" : "#e2e8f0" }}>{x.on ? x.on.totalMae.toFixed(2) : "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
             <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginBottom: 8, color: "#cbd5e1" }}>
               <span>
                 Otteluita: <strong>{bt.n}</strong> (kokoonpano mukana {bt.nLineup})

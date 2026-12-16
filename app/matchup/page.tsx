@@ -8,10 +8,11 @@ import { teamMinuteScale, canonTeam, type PrevRow } from "@/lib/prevSeason";
 import { computePreseason, calibrateCarry, WINS_PER_NET } from "@/lib/preseason";
 import { REPL_O, REPL_D } from "@/lib/availability";
 import { withRatings, RATING_LABEL, type RatingSource } from "@/lib/ratings";
-import { teamModelFor } from "@/lib/teamModel";
+import { teamModelFor, gamesByTeamFrom, opponentAdjustedByTeam, priorsFromPre, type PlayedGame } from "@/lib/teamModel";
 import { usePathname } from "next/navigation";
 import CupView from "./CupView";
 import { indexLogs } from "@/lib/props";
+import { makeLineupDelta } from "@/lib/lineupDelta";
 
 type TeamStats = {
   id: string;
@@ -294,6 +295,8 @@ export default function MatchupPage() {
   const [leagueNorm, setLeagueNormState] = useState(true);
   // Odotetut poissaolot kauden keskitasoon (win total -vertailu, Teams, Kausi). Pois = vanha tapa.
   const [injuryAdj, setInjuryAdj] = useState(true);
+  const [oppAdj, setOppAdj] = useState(false); // vastustajakorjatut ottelukohtaiset luvut EWMA:han
+  const [boxRows, setBoxRows] = useState<any[] | null>(null); // ESPN box score: kuka pelasi (game_players)
   useEffect(() => {
     try {
       if (localStorage.getItem("matchup_league_norm_v1") === "0") setLeagueNormState(false);
@@ -595,6 +598,7 @@ export default function MatchupPage() {
           if (m.carry && typeof m.carry.player === "number") setCarry(m.carry);
           if (typeof m.leagueNorm === "boolean") setLeagueNorm(m.leagueNorm);
           if (typeof m.injuryAdj === "boolean") setInjuryAdj(m.injuryAdj);
+          if (typeof m.oppAdj === "boolean") setOppAdj(m.oppAdj);
           if (typeof m.marketWeight === "number") setMarketWeight(m.marketWeight);
           if (typeof m.paceShift === "number") setPaceShift(m.paceShift);
           if (typeof m.alpha === "number") setAlpha(m.alpha);
@@ -743,7 +747,7 @@ export default function MatchupPage() {
   const darkoCount = players.filter((p: any) => p.darko_o != null).length;
 
   const modelSettings = {
-    blendWeight, carry, leagueNorm, injuryAdj, marketWeight, paceShift, alpha, paceAlpha, paceMethod,
+    blendWeight, carry, leagueNorm, injuryAdj, oppAdj, marketWeight, paceShift, alpha, paceAlpha, paceMethod,
     b2bPaceAdj, b2bPenalty, threeInFourPenalty, marginSd, totalSd, ratingSource,
     preHcaFactor, preTotalShift,
     // Pelipaikat: vain viimeisen 60 päivän ottelut (avain alkaa päivämäärällä).
@@ -833,6 +837,27 @@ export default function MatchupPage() {
   // Korjaus = pelaajan vaikutus × (E − poissa nyt). Palannut pelaaja saa siis
   // lisäyksen, joka hiipuu pelien myötä; poissa oleva vähennyksen, joka hiipuu.
   const refDate = gameDate || "9999-12-31";
+  // EWMA:n syöte: raa'at tai vastustajakorjatut ottelukohtaiset luvut (vain ennen ottelupäivää pelatut).
+  // Vastustajakorjauksessa ottelut suhteutetaan molempien sen illan kokoonpanoon (box score).
+  useEffect(() => {
+    if (!oppAdj || boxRows) return;
+    fetch("/api/game-players")
+      .then((r) => r.json())
+      .then((j) => {
+        if (!j.error) setBoxRows(j.rows ?? []);
+      })
+      .catch(() => {});
+  }, [oppAdj, boxRows]);
+  const lineupDelta = useMemo(
+    () => (oppAdj && boxRows && boxRows.length ? makeLineupDelta(players as any, boxRows as any) : null),
+    [oppAdj, boxRows, players]
+  );
+  // Täyden kokoonpanon taso → poissaoloja ei ole upotettu EWMA:han (E = 0).
+  const fullStrength = !!lineupDelta;
+  const gamesForModel = useMemo(() => {
+    if (!oppAdj) return gamesByTeam as Record<string, PlayedGame[]>;
+    return opponentAdjustedByTeam(gamesByTeamFrom(games as any), refDate, priorsFromPre(pre.byTeam as any), 8, 25, lineupDelta);
+  }, [oppAdj, gamesByTeam, games, refDate, pre, lineupDelta]);
   function absenceOf(p: DbPlayer): AbsenceInfo {
     const t = teams.find((x) => x.team === p.team);
     const wEff = t?.coach_change ? 1 : blendWeight / 100;
@@ -849,7 +874,7 @@ export default function MatchupPage() {
       missed += absent;
     }
     const out = inStint(refDate);
-    return { out, embedded: e, missed: out ? missed : 0, prevShare };
+    return { out, embedded: fullStrength ? 0 : e, missed: out ? missed : 0, prevShare };
   }
   // Poissa tässä ottelussa, ellei minuutteja ole käsin asetettu.
   const effOut = (p: DbPlayer) => gameMin[p.id] === undefined && absenceOf(p).out;
@@ -917,7 +942,7 @@ export default function MatchupPage() {
     const resO = pr.resO;
     const resD = pr.resD;
 
-    const played = gamesByTeam[team.team] ?? [];
+    const played = gamesForModel[team.team] ?? [];
     const off = usePrev ? offseason[team.team] : undefined;
     const offO = pr.offO;
     const offD = pr.offD;
@@ -1184,7 +1209,6 @@ export default function MatchupPage() {
 
   // Minuutit viime peleistä (ESPN box score): painotettu keskiarvo pelaajan 8 viimeisestä
   // pelatusta ottelusta (uusin painaa eniten), poissaolijat 0, skaalaus 240:een (max 42 min).
-  const [boxRows, setBoxRows] = useState<any[] | null>(null);
   async function recentMinutes(roster: DbPlayer[]) {
     let rows = boxRows;
     if (!rows) {
@@ -2086,6 +2110,17 @@ export default function MatchupPage() {
               Joukkueiden Net-lukujen summa on aina 0, joten jos kaikki &quot;paranevat&quot;, se on mallin harha. Päällä: liigan
               keskimääräinen muutos (nyt O {offseasonNorm.meanO >= 0 ? "+" : ""}{offseasonNorm.meanO.toFixed(2)}, D{" "}
               {offseasonNorm.meanD >= 0 ? "+" : ""}{offseasonNorm.meanD.toFixed(2)}) vähennetään jokaiselta.
+            </div>
+            <label style={{ fontSize: 12, color: "#94a3b8", display: "flex", gap: 6, alignItems: "center", marginTop: 14 }}>
+              <input type="checkbox" checked={oppAdj} onChange={(e) => setOppAdj(e.target.checked)} />
+              Vastustajakorjaus (tempo, ORTG, DRTG)
+            </label>
+            <div style={{ fontSize: 11, color: "#64748b" }}>
+              Päällä: jokaisesta pelatusta ottelusta poistetaan vastustajan vaikutus ennen EWMA:ta (nopea joukkue ei näytä hitaalta, vaikka
+              olisi pelannut hitaita vastaan; sama hyökkäykselle ja puolustukselle). Hyökkäys ja puolustus suhteutetaan molempien joukkueiden
+              sen illan kokoonpanoon (box score: kuka pelasi), joten malli oppii täyden kokoonpanon tason ja tämän illan poissaolot
+              vähennetään siitä kokonaan. {oppAdj && (boxRows ? `Kokoonpanoja: ${new Set(boxRows.map((r: any) => r.date + r.team)).size / 2 | 0} ottelua.` : "Ladataan kokoonpanoja…")}
+              Vertaa Teams-sivun takautuvassa testissä.
             </div>
             <label style={{ fontSize: 12, color: "#94a3b8", display: "flex", gap: 6, alignItems: "center", marginTop: 14 }}>
               <input type="checkbox" checked={injuryAdj} onChange={(e) => setInjuryAdj(e.target.checked)} />

@@ -2,9 +2,10 @@
 // olisi ennustanut ottelupäivänä (vain sitä ennen pelatut ottelut EWMA:ssa),
 // ja verrataan toteutuneeseen. Ei ottelukohtaista kokoonpanoa (poissaoloja ei
 // tiedetä takautuvasti), ei käsin säätöjä eikä liigan tehokkuussäätöä.
-import { teamModelFor, gamesByTeamFrom, seasonStartFrom, LEAGUE_AVG_PACE, type TxRow } from "@/lib/teamModel";
+import { teamModelFor, gamesByTeamFrom, seasonStartFrom, opponentAdjustedByTeam, priorsFromPre, LEAGUE_AVG_PACE, type TxRow } from "@/lib/teamModel";
 import { teamMinuteScale, canonTeam, makePlayerFinder } from "@/lib/prevSeason";
 import { REPL_O, REPL_D } from "@/lib/availability";
+import { makeLineupDelta } from "@/lib/lineupDelta";
 
 export type LineupPlayer = { team: string; name: string; oepm: number; depm: number; mpg_base: number; active: boolean };
 export type GamePlayerRow = { date: string; team: string; player_name: string; did_play: boolean };
@@ -67,6 +68,8 @@ export function runBacktest(opts: {
   // käsitellään kuten Matchupin OUT: minuutit korvaavan tason pelaajalle ja
   // tuplalaskennan korjaus (1 − E), E = poissaolon EWMA joukkueen aiemmista peleistä.
   lineups?: { players: LineupPlayer[]; rows: GamePlayerRow[] } | null;
+  // Vastustajakorjatut ottelukohtaiset luvut EWMA:han (lib/teamModel opponentAdjustedByTeam).
+  oppAdj?: boolean;
 }): BtResult | null {
   const { games, preByTeam, transactions, alpha, paceAlpha, usePrev, homeAdv } = opts;
   const paceMethod = opts.paceMethod ?? "additive";
@@ -74,6 +77,10 @@ export function runBacktest(opts: {
   const p34 = opts.threeInFourPenalty ?? 1.5;
   const b2bPace = opts.b2bPaceAdj ?? -0.45;
   const byTeamAll = gamesByTeamFrom(games);
+  const priors = priorsFromPre(preByTeam);
+  // Vastustajakorjaus + kokoonpanot: luvut suhteutetaan molempien sen illan kokoonpanoon,
+  // jolloin malli oppii täyden kokoonpanon tason eikä poissaoloja ole upotettu EWMA:han (E = 0).
+  const ldelta = opts.oppAdj && opts.lineups && opts.lineups.rows.length ? makeLineupDelta(opts.lineups.players, opts.lineups.rows) : null;
   const seasonStart = seasonStartFrom(games);
   const teams = Object.keys(preByTeam);
   const played = games
@@ -99,10 +106,11 @@ export function runBacktest(opts: {
     const hit = cache.get(date);
     if (hit) return hit;
     const m: Record<string, { o: number; d: number; p: number; oa: number; da: number }> = {};
+    const adjMap = opts.oppAdj ? opponentAdjustedByTeam(byTeamAll, date, priors, 8, 25, ldelta) : null;
     for (const t of teams) {
       const pr = preByTeam[t];
       const tm = teamModelFor(t, pr, {
-        played: (byTeamAll[t] ?? []).filter((g) => g.date < date),
+        played: adjMap ? adjMap[t] ?? [] : (byTeamAll[t] ?? []).filter((g) => g.date < date),
         transactions: transactions.filter((x) => x.date < date),
         alpha,
         paceAlpha,
@@ -149,7 +157,7 @@ export function runBacktest(opts: {
       const r = find(p.name) as any;
       const present = !!r?.row?.did_play;
       const key = `${team}|${p.name}`;
-      return { p, base, present, key, E: embedded[key] ?? 0 };
+      return { p, base, present, key, E: ldelta ? 0 : embedded[key] ?? 0 };
     });
     let outBase = 0, outW = 0, presentBase = 0;
     for (const x of st) {
